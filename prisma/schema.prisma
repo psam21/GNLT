@@ -1,0 +1,128 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// For Prisma 7 compatibility
+// The url in datasource is still supported in Prisma 7
+
+model RawObservation {
+  id            String   @id @default(cuid())
+  seriesKey     String
+  provider      String
+  providerId    String
+  observationDate DateTime
+  publicationDate DateTime?
+  retrievalDate   DateTime   @default(now())
+  nativeValue     Decimal
+  nativeCurrency  String
+  nativeUnit      String
+  frequency       String
+  sourceUrl       String
+  isEstimated     Boolean    @default(false)
+  isCarriedForward Boolean   @default(false)
+  metadata        Json?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  @@unique([seriesKey, observationDate])
+  @@index([retrievalDate])
+}
+
+model FxObservation {
+  id            String   @id @default(cuid())
+  pair          String
+  provider      String
+  providerId    String
+  observationDate DateTime
+  retrievalDate   DateTime   @default(now())
+  rate            Decimal
+  quoteConvention String
+  sourceUrl       String
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  @@unique([pair, observationDate, provider])
+  @@index([pair, observationDate])
+}
+
+model NormalizedComponent {
+  id            String   @id @default(cuid())
+  componentKey  String
+  observationDate DateTime
+  publicationDate DateTime?
+  localCurrencyValue Decimal
+  localCurrency   String
+  usdValue        Decimal
+  fxRate          Decimal
+  fxPair          String
+  fxObservationDate DateTime
+  isEstimated     Boolean    @default(false)
+  isCarriedForward Boolean   @default(false)
+  rawObservationId String?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  @@unique([componentKey, observationDate])
+  @@index([observationDate])
+}
+
+model GlobalLiquidityObservation {
+  id            String   @id @default(cuid())
+  frequency     String
+  observationDate DateTime
+  fedTotalAssetsUsd     Decimal
+  bojTotalAssetsUsd     Decimal
+  pbocTotalAssetsUsd    Decimal
+  boeTotalAssetsUsd     Decimal
+  ecbTotalAssetsUsd     Decimal
+  fedOnRrpUsd           Decimal
+  usTgaUsd              Decimal
+  globalNetLiquidityUsd Decimal
+  peakValueUsd          Decimal?
+  peakDate              DateTime?
+  gapFromPeakUsd        Decimal?
+  gapFromPeakPct        Decimal?
+  dataFreshness         String
+  oldestComponentDate   DateTime?
+  createdAt             DateTime   @default(now())
+  updatedAt             DateTime   @updatedAt
+
+  @@unique([frequency, observationDate])
+  @@index([observationDate])
+  @@index([frequency])
+}
+
+model IngestionRun {
+  id            String   @id @default(cuid())
+  runType       String
+  status        String
+  startedAt     DateTime   @default(now())
+  completedAt   DateTime?
+  seriesFetched Int        @default(0)
+  seriesFailed  Int        @default(0)
+  errors        Json?
+  metadata      Json?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  @@index([runType, startedAt])
+}
+
+model SourceHealth {
+  id            String   @id @default(cuid())
+  seriesKey     String   @unique
+  provider      String
+  lastSuccess   DateTime?
+  lastFailure   DateTime?
+  consecutiveFailures Int  @default(0)
+  lastError     String?
+  lastObservationDate DateTime?
+  lastObservationValue Decimal?
+  status        String   @default("unknown")
+  updatedAt     DateTime   @updatedAt
+}

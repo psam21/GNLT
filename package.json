@@ -1,0 +1,54 @@
+{
+  "name": "gnlt",
+  "version": "1.0.0",
+  "description": "Global Net Liquidity Tracker",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "test": "jest",
+    "test:watch": "jest --watch",
+    "test:coverage": "jest --coverage",
+    "db:generate": "prisma generate",
+    "db:push": "prisma db push",
+    "db:migrate": "prisma migrate dev",
+    "db:studio": "prisma studio",
+    "backfill": "tsx scripts/backfill.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/psam21/GNLT.git"
+  },
+  "keywords": ["liquidity", "central-bank", "macro", "economics", "dashboard"],
+  "author": "",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/psam21/GNLT/issues"
+  },
+  "homepage": "https://github.com/psam21/GNLT#readme",
+  "dependencies": {
+    "@prisma/client": "^5.22.0",
+    "date-fns": "^4.4.0",
+    "next": "^14.2.35",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "recharts": "^3.11.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/jest": "^29.5.12",
+    "@types/node": "^20.12.7",
+    "@types/react": "^18.3.1",
+    "@types/react-dom": "^18.3.0",
+    "autoprefixer": "^10.4.19",
+    "jest": "^29.7.0",
+    "postcss": "^8.4.38",
+    "prisma": "^5.22.0",
+    "tailwindcss": "^3.4.3",
+    "ts-jest": "^29.1.2",
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.4"
+  }
+}
