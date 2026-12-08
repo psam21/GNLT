@@ -13,6 +13,9 @@ export const metadata: Metadata = {
   description: 'Track global net liquidity using central bank balance sheet data',
 };
 
+// Force dynamic rendering to avoid database access during static generation
+export const dynamic = 'force-dynamic';
+
 async function getDashboardData() {
   // Get latest liquidity data for all frequencies
   const [daily, weekly, monthly] = await Promise.all([
