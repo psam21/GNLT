@@ -53,7 +53,7 @@ All foreign central bank balance sheets are converted to USD using **historical 
 
 - Node.js 18+
 - PostgreSQL database
-- FRED API key (free from [FRED](https://fred.stlouisfed.org/docs/api/api_key.html))
+- FRED API key (optional; public FRED CSV endpoints are used when no valid key is configured)
 
 ### Installation
 
@@ -69,14 +69,31 @@ npm install
 cp .env.example .env
 # Edit .env with your DATABASE_URL and FRED_API_KEY
 
+# Optional: pull production variables from a linked Vercel project into an ignored local file
+vercel env pull .env.production.local --environment production
+
 # Generate Prisma client
 npx prisma generate
 
 # Run database migrations
 npx prisma migrate dev --name init
 
-# Run historical backfill (populates database with historical data)
-npx tsx scripts/backfill.ts
+# Populate data incrementally in ordered phases. Each phase can be restarted.
+npm run backfill:sources
+npm run backfill:fx
+npm run backfill:normalize
+npm run backfill:carry-forward
+npm run backfill:calculate
+
+# Or run all phases in order
+npm run backfill
+
+# Bootstrap historical coverage explicitly if a database has only recent/partial data
+npm run backfill -- --from 1998-01-01
+
+# Limit a run to a date range and selected output frequencies
+npm run backfill:sources -- --from 2024-01-01 --to 2024-12-31
+npm run backfill -- --from 2024-01-01 --to 2024-12-31 --frequencies weekly,monthly
 
 # Start development server
 npm run dev
@@ -87,7 +104,9 @@ npm run dev
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `DATABASE_URL` | PostgreSQL connection string | Yes |
-| `FRED_API_KEY` | FRED API key for US data and FX | Yes |
+| `DATABASE_URL_POOLED` | Optional pooled PostgreSQL connection; preferred when set | No |
+| `PRISMA_DATABASE_URL` | Optional Prisma-specific fallback when other database URLs are not set | No |
+| `FRED_API_KEY` | Optional FRED API key; public CSV endpoints work without it | No |
 | `CRON_SECRET` | Secret for Vercel cron endpoint | Yes |
 | `REFRESH_SECRET` | Secret for manual refresh endpoint | Yes |
 | `BOJ_API_BASE_URL` | BOJ API base (optional) | No |
@@ -120,6 +139,7 @@ npm run dev
 │   ├── config/
 │   │   └── series-registry.ts   # Source metadata registry
 │   ├── sources/
+│   │   ├── date-range.ts       # Provider date-window utilities
 │   │   ├── fred.ts              # FRED adapter
 │   │   ├── boj.ts               # BOJ adapter
 │   │   ├── ecb.ts               # ECB adapter
@@ -131,6 +151,7 @@ npm run dev
 │   │   ├── fx-conversion.ts     # FX conversion & decomposition
 │   │   └── period-aggregation.ts # Daily/weekly/monthly rules
 │   ├── ingestion/
+│   │   ├── backfill.ts         # Incremental backfill phase orchestration
 │   │   ├── orchestrator.ts      # Ingestion coordination
 │   │   └── normalizer.ts        # Data normalization
 │   └── data/
@@ -138,12 +159,45 @@ npm run dev
 ├── prisma/
 │   └── schema.prisma            # Database schema
 ├── scripts/
-│   └── backfill.ts              # Historical backfill script
+│   ├── backfill.ts              # Runs the incremental phases in order
+│   ├── backfill-sources.ts      # Raw source observations
+│   ├── backfill-fx.ts           # Historical FX rates
+│   ├── backfill-normalize.ts    # USD-normalized components
+│   ├── backfill-carry-forward.ts # Higher-frequency aligned components
+│   └── backfill-calculate.ts    # Global liquidity calculations
 ├── tests/
 │   ├── calculations/
 │   └── ingestion/
 └── public/
 ```
+
+### Incremental backfill phases
+
+Backfill phases are idempotent and can be run separately or resumed after a failure.
+Without `--from`, source and FX phases overlap their latest stored observations by a
+frequency-specific window so provider corrections are picked up without downloading
+the entire history on each run. Normalization, carry-forward, and calculation use the
+latest raw/normalized overlap as their starting point. On an empty database, the
+source adapters start from their configured coverage dates.
+The source overlap is 14 days for daily, 28 days for weekly, 62 days for monthly
+and PBOC monthly data, and 120 days for quarterly data. PBOC's annual page is fetched
+for the year containing the overlap date, while only the overlap window is updated.
+
+Run phases in this order:
+
+1. `npm run backfill:sources` fetches raw observations.
+2. `npm run backfill:fx` fetches historical exchange rates.
+3. `npm run backfill:normalize` converts raw observations to normalized USD components.
+4. `npm run backfill:carry-forward` creates daily, weekly, or monthly carried-forward values.
+5. `npm run backfill:calculate` calculates global liquidity for the selected frequencies.
+
+`npm run backfill` runs all five phases sequentially and prints a database summary.
+Every command accepts optional `--from YYYY-MM-DD` and `--to YYYY-MM-DD` arguments.
+The all-phases, carry-forward, and calculate commands also accept
+`--frequencies daily,weekly,monthly`. Errors are printed in full and cause a non-zero
+exit status. Local commands load `.env.production.local` (if present) before importing
+Prisma; `DATABASE_URL_POOLED` is preferred, followed by `DATABASE_URL` and
+`PRISMA_DATABASE_URL`.
 
 ## Key Methodological Principles
 

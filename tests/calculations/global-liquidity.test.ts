@@ -3,8 +3,17 @@
  * Tests the core formula and FX conversion with fixed fixtures
  */
 
-import { calculateGlobalNetLiquidity } from '@/lib/calculations/global-liquidity';
+jest.mock('@/lib/data/prisma', () => ({
+  prisma: {
+    $queryRaw: jest.fn(),
+  },
+}));
+
+import { calculateGlobalLiquidityForDate, calculateGlobalNetLiquidity } from '@/lib/calculations/global-liquidity';
+import { prisma } from '@/lib/data/prisma';
 import { convertToUsd } from '@/lib/sources/fx';
+
+const queryRaw = jest.mocked(prisma.$queryRaw);
 
 describe('Global Net Liquidity Calculation', () => {
   describe('Core Formula', () => {
@@ -140,6 +149,45 @@ describe('Global Net Liquidity Calculation', () => {
       expect(fxEffect).toBeCloseTo(50.00, 1);
       expect(localEffect + fxEffect).toBeCloseTo(totalChange, 1);
     });
+  });
+});
+
+describe('Global Liquidity Calculation Inputs', () => {
+  const date = new Date('2026-01-31T00:00:00.000Z');
+  const components = [
+    { componentKey: 'fed_total_assets', observationDate: date, usdValue: 100, isCarriedForward: false },
+    { componentKey: 'boj_total_assets', observationDate: date, usdValue: 20, isCarriedForward: false },
+    { componentKey: 'pboc_total_assets', observationDate: date, usdValue: 30, isCarriedForward: false },
+    { componentKey: 'boe_total_assets', observationDate: date, usdValue: 40, isCarriedForward: false },
+    { componentKey: 'ecb_total_assets', observationDate: date, usdValue: 50, isCarriedForward: false },
+    { componentKey: 'fed_on_rrp', observationDate: date, usdValue: 5, isCarriedForward: false },
+    { componentKey: 'us_tga', observationDate: date, usdValue: 10, isCarriedForward: false },
+  ];
+
+  beforeEach(() => {
+    queryRaw.mockReset();
+  });
+
+  it('calculates when all seven component keys are present', async () => {
+    queryRaw.mockResolvedValue(components as never);
+
+    const result = await calculateGlobalLiquidityForDate(date, 'daily');
+
+    expect(result?.globalNetLiquidityUsd).toBe(225);
+    expect(Object.keys(result?.componentObservationDates ?? {})).toHaveLength(7);
+  });
+
+  it('does not calculate when a required component is missing', async () => {
+    queryRaw.mockResolvedValue(components.slice(0, 6) as never);
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const result = await calculateGlobalLiquidityForDate(date, 'daily');
+
+    expect(result).toBeNull();
+    expect(warning).toHaveBeenCalledWith(
+      expect.stringContaining('Missing components for 2026-01-31')
+    );
+    warning.mockRestore();
   });
 });
 

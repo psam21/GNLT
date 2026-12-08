@@ -5,19 +5,29 @@
 
 import { FX_REGISTRY, FxSeriesMetadata } from '@/lib/config/series-registry';
 import { prisma } from '@/lib/data/prisma';
+import { isDatabaseConnectionError } from '@/lib/data/errors';
+import { chunkArray, DateRange, formatIsoDate, isWithinDateRange } from './date-range';
+import { fetchWithRetry } from './http';
 
 const FRED_CSV_BASE = 'https://fred.stlouisfed.org/graph/fredgraph.csv';
+const SOURCE_USER_AGENT = 'GNLT/1.0 (+https://github.com/psam21/GNLT)';
 
 export interface FxObservation {
   date: string;
   rate: number;
 }
 
-export async function fetchFredFxSeries(seriesId: string): Promise<FxObservation[]> {
-  const url = `${FRED_CSV_BASE}?id=${seriesId}`;
+export async function fetchFredFxSeries(seriesId: string, dateRange: DateRange = {}): Promise<FxObservation[]> {
+  const params = new URLSearchParams({ id: seriesId });
+  if (dateRange.startDate) params.set('cosd', formatIsoDate(dateRange.startDate));
+  if (dateRange.endDate) params.set('coed', formatIsoDate(dateRange.endDate));
+  const url = `${FRED_CSV_BASE}?${params}`;
   
-  const response = await fetch(url, {
-    headers: { 'Accept': 'text/csv' },
+  const response = await fetchWithRetry(url, {
+    headers: {
+      'Accept': 'text/csv',
+      'User-Agent': SOURCE_USER_AGENT,
+    },
     next: { revalidate: 3600 },
   });
 
@@ -60,40 +70,74 @@ export async function storeFxObservations(
   pair: string,
   fxMeta: FxSeriesMetadata,
   observations: FxObservation[],
-  provider: string = 'FRED'
+  provider: string = 'FRED',
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const errors: string[] = [];
-  let stored = 0;
+  const observationsByDate = new Map<number, { date: string; observationDate: Date; rate: number }>();
 
   for (const obs of observations) {
-    try {
-      const observationDate = new Date(obs.date);
+    const observationDate = new Date(`${obs.date}T00:00:00.000Z`);
+    if (!Number.isFinite(obs.rate) || Number.isNaN(observationDate.getTime())) {
+      errors.push(`Invalid FX rate for ${pair} on ${obs.date}: ${obs.rate}`);
+      continue;
+    }
+    if (!isWithinDateRange(observationDate, dateRange)) continue;
+    observationsByDate.set(observationDate.getTime(), { date: obs.date, observationDate, rate: obs.rate });
+  }
 
-      await prisma.fxObservation.upsert({
-        where: {
-          pair_observationDate_provider: {
-            pair,
-            observationDate,
-            provider,
-          },
-        },
-        update: {
-          rate: obs.rate,
-          retrievalDate: new Date(),
-        },
-        create: {
+  const rows = [...observationsByDate.values()];
+  if (rows.length === 0) return { stored: 0, errors };
+
+  const existing = await prisma.fxObservation.findMany({
+    where: {
+      pair,
+      provider,
+      observationDate: { in: rows.map((row) => row.observationDate) },
+    },
+    select: { observationDate: true, rate: true },
+  });
+  const existingByDate = new Map(
+    existing.map((row) => [row.observationDate.getTime(), Number(row.rate)])
+  );
+  const rowsToCreate = rows.filter((row) => !existingByDate.has(row.observationDate.getTime()));
+  const rowsToUpdate = rows.filter((row) =>
+    existingByDate.has(row.observationDate.getTime()) &&
+    existingByDate.get(row.observationDate.getTime()) !== row.rate
+  );
+  let stored = existingByDate.size;
+
+  for (const row of rowsToUpdate) {
+    try {
+      await prisma.fxObservation.updateMany({
+        where: { pair, provider, observationDate: row.observationDate },
+        data: { rate: row.rate, retrievalDate: new Date() },
+      });
+    } catch (error) {
+      if (isDatabaseConnectionError(error)) throw error;
+      stored--;
+      errors.push(`Failed to update FX ${pair} on ${row.date}: ${error}`);
+    }
+  }
+
+  for (const chunk of chunkArray(rowsToCreate, 500)) {
+    try {
+      const result = await prisma.fxObservation.createMany({
+        data: chunk.map(({ observationDate, rate }) => ({
           pair,
           provider,
           providerId: fxMeta.id,
           observationDate,
-          rate: obs.rate,
+          rate,
           quoteConvention: fxMeta.quote,
           sourceUrl: fxMeta.url,
-        },
+        })),
+        skipDuplicates: true,
       });
-      stored++;
+      stored += result.count;
     } catch (error) {
-      errors.push(`Failed to store FX ${pair} on ${obs.date}: ${error}`);
+      if (isDatabaseConnectionError(error)) throw error;
+      errors.push(`Failed to bulk-store FX ${pair}: ${error}`);
     }
   }
 
@@ -101,23 +145,26 @@ export async function storeFxObservations(
 }
 
 export async function fetchAndStoreFredFxSeries(
-  pair: string
+  pair: string,
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const fxMeta = FX_REGISTRY.find((f) => f.pair === pair);
   if (!fxMeta) {
     throw new Error(`FX pair ${pair} not found in registry`);
   }
 
-  const observations = await fetchFredFxSeries(fxMeta.id);
-  return storeFxObservations(pair, fxMeta, observations);
+  const observations = await fetchFredFxSeries(fxMeta.id, dateRange);
+  return storeFxObservations(pair, fxMeta, observations, 'FRED', dateRange);
 }
 
-export async function fetchAllFredFxSeries(): Promise<Record<string, { stored: number; errors: string[] }>> {
+export async function fetchAllFredFxSeries(
+  dateRange: DateRange = {}
+): Promise<Record<string, { stored: number; errors: string[] }>> {
   const results: Record<string, { stored: number; errors: string[] }> = {};
   
   for (const fxMeta of FX_REGISTRY) {
     try {
-      results[fxMeta.pair] = await fetchAndStoreFredFxSeries(fxMeta.pair);
+      results[fxMeta.pair] = await fetchAndStoreFredFxSeries(fxMeta.pair, dateRange);
     } catch (error) {
       results[fxMeta.pair] = { stored: 0, errors: [String(error)] };
     }

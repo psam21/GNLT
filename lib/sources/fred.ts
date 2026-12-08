@@ -5,9 +5,14 @@
 
 import { SERIES_REGISTRY, SeriesMetadata } from '@/lib/config/series-registry';
 import { prisma } from '@/lib/data/prisma';
+import { isDatabaseConnectionError } from '@/lib/data/errors';
+import { chunkArray, DateRange, formatIsoDate, isWithinDateRange } from './date-range';
+import { fetchWithRetry } from './http';
 
 const FRED_API_BASE = 'https://api.stlouisfed.org/fred';
 const FRED_CSV_BASE = 'https://fred.stlouisfed.org/graph/fredgraph.csv';
+const FRED_API_KEY_PATTERN = /^[a-z0-9]{32}$/;
+const SOURCE_USER_AGENT = 'GNLT/1.0 (+https://github.com/psam21/GNLT)';
 
 export interface FredObservation {
   date: string;
@@ -21,22 +26,38 @@ export interface FredSeriesResponse {
 export async function fetchFredSeries(
   seriesId: string,
   apiKey?: string,
-  useCsv = false
+  useCsv = false,
+  dateRange: DateRange = {}
 ): Promise<FredObservation[]> {
-  if (useCsv || !apiKey) {
-    return fetchFredSeriesCsv(seriesId);
+  if (useCsv || !apiKey || !FRED_API_KEY_PATTERN.test(apiKey)) {
+    if (apiKey && !FRED_API_KEY_PATTERN.test(apiKey)) {
+      console.warn('FRED_API_KEY has an invalid format; using the public CSV endpoint.');
+    }
+    return fetchFredSeriesCsv(seriesId, dateRange);
   }
-  return fetchFredSeriesApi(seriesId, apiKey);
+  return fetchFredSeriesApi(seriesId, apiKey, dateRange);
 }
 
 async function fetchFredSeriesApi(
   seriesId: string,
-  apiKey: string
+  apiKey: string,
+  dateRange: DateRange
 ): Promise<FredObservation[]> {
-  const url = `${FRED_API_BASE}/series/observations?series_id=${seriesId}&api_key=${apiKey}&file_type=json&sort_order=asc`;
+  const params = new URLSearchParams({
+    series_id: seriesId,
+    api_key: apiKey,
+    file_type: 'json',
+    sort_order: 'asc',
+  });
+  if (dateRange.startDate) params.set('observation_start', formatIsoDate(dateRange.startDate));
+  if (dateRange.endDate) params.set('observation_end', formatIsoDate(dateRange.endDate));
+  const url = `${FRED_API_BASE}/series/observations?${params}`;
   
-  const response = await fetch(url, {
-    headers: { 'Accept': 'application/json' },
+  const response = await fetchWithRetry(url, {
+    headers: {
+      'Accept': 'application/json',
+      'User-Agent': SOURCE_USER_AGENT,
+    },
     next: { revalidate: 3600 },
   });
 
@@ -53,11 +74,17 @@ async function fetchFredSeriesApi(
     }));
 }
 
-async function fetchFredSeriesCsv(seriesId: string): Promise<FredObservation[]> {
-  const url = `${FRED_CSV_BASE}?id=${seriesId}`;
+async function fetchFredSeriesCsv(seriesId: string, dateRange: DateRange): Promise<FredObservation[]> {
+  const params = new URLSearchParams({ id: seriesId });
+  if (dateRange.startDate) params.set('cosd', formatIsoDate(dateRange.startDate));
+  if (dateRange.endDate) params.set('coed', formatIsoDate(dateRange.endDate));
+  const url = `${FRED_CSV_BASE}?${params}`;
   
-  const response = await fetch(url, {
-    headers: { 'Accept': 'text/csv' },
+  const response = await fetchWithRetry(url, {
+    headers: {
+      'Accept': 'text/csv',
+      'User-Agent': SOURCE_USER_AGENT,
+    },
     next: { revalidate: 3600 },
   });
 
@@ -96,33 +123,61 @@ function parseFredCsv(csvText: string, seriesId: string): FredObservation[] {
 export async function storeRawObservations(
   seriesKey: string,
   seriesMeta: SeriesMetadata,
-  observations: FredObservation[]
+  observations: FredObservation[],
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const errors: string[] = [];
-  let stored = 0;
+  const observationsByDate = new Map<number, { date: string; observationDate: Date; nativeValue: number }>();
 
   for (const obs of observations) {
+    const observationDate = new Date(`${obs.date}T00:00:00.000Z`);
+    const nativeValue = Number(obs.value);
+
+    if (Number.isNaN(observationDate.getTime()) || !Number.isFinite(nativeValue)) {
+      errors.push(`Invalid value for ${seriesKey} on ${obs.date}: ${obs.value}`);
+      continue;
+    }
+    if (!isWithinDateRange(observationDate, dateRange)) continue;
+    observationsByDate.set(observationDate.getTime(), { date: obs.date, observationDate, nativeValue });
+  }
+
+  const rows = [...observationsByDate.values()];
+  if (rows.length === 0) return { stored: 0, errors };
+
+  const existing = await prisma.rawObservation.findMany({
+    where: {
+      seriesKey,
+      observationDate: { in: rows.map((row) => row.observationDate) },
+    },
+    select: { observationDate: true, nativeValue: true },
+  });
+  const existingByDate = new Map(
+    existing.map((row) => [row.observationDate.getTime(), Number(row.nativeValue)])
+  );
+  const rowsToCreate = rows.filter((row) => !existingByDate.has(row.observationDate.getTime()));
+  const rowsToUpdate = rows.filter((row) =>
+    existingByDate.has(row.observationDate.getTime()) &&
+    existingByDate.get(row.observationDate.getTime()) !== row.nativeValue
+  );
+  let stored = existingByDate.size;
+
+  for (const row of rowsToUpdate) {
     try {
-      const observationDate = new Date(obs.date);
-      const nativeValue = parseFloat(obs.value);
+      await prisma.rawObservation.updateMany({
+        where: { seriesKey, observationDate: row.observationDate },
+        data: { nativeValue: row.nativeValue, retrievalDate: new Date() },
+      });
+    } catch (error) {
+      if (isDatabaseConnectionError(error)) throw error;
+      stored--;
+      errors.push(`Failed to update ${seriesKey} on ${row.date}: ${error}`);
+    }
+  }
 
-      if (isNaN(nativeValue)) {
-        errors.push(`Invalid value for ${seriesKey} on ${obs.date}: ${obs.value}`);
-        continue;
-      }
-
-      await prisma.rawObservation.upsert({
-        where: {
-          seriesKey_observationDate: {
-            seriesKey,
-            observationDate,
-          },
-        },
-        update: {
-          nativeValue,
-          retrievalDate: new Date(),
-        },
-        create: {
+  for (const chunk of chunkArray(rowsToCreate, 500)) {
+    try {
+      const result = await prisma.rawObservation.createMany({
+        data: chunk.map(({ observationDate, nativeValue }) => ({
           seriesKey,
           provider: seriesMeta.provider,
           providerId: seriesMeta.providerSeriesId,
@@ -132,11 +187,13 @@ export async function storeRawObservations(
           nativeUnit: seriesMeta.nativeUnit,
           frequency: seriesMeta.nativeFrequency,
           sourceUrl: seriesMeta.sourceUrl,
-        },
+        })),
+        skipDuplicates: true,
       });
-      stored++;
+      stored += result.count;
     } catch (error) {
-      errors.push(`Failed to store ${seriesKey} on ${obs.date}: ${error}`);
+      if (isDatabaseConnectionError(error)) throw error;
+      errors.push(`Failed to bulk-store ${seriesKey}: ${error}`);
     }
   }
 
@@ -145,13 +202,14 @@ export async function storeRawObservations(
 
 export async function fetchAndStoreFredSeries(
   seriesKey: string,
-  apiKey?: string
+  apiKey?: string,
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const seriesMeta = SERIES_REGISTRY.find((s) => s.key === seriesKey);
   if (!seriesMeta) {
     throw new Error(`Series ${seriesKey} not found in registry`);
   }
 
-  const observations = await fetchFredSeries(seriesMeta.providerSeriesId, apiKey);
-  return storeRawObservations(seriesKey, seriesMeta, observations);
+  const observations = await fetchFredSeries(seriesMeta.providerSeriesId, apiKey, false, dateRange);
+  return storeRawObservations(seriesKey, seriesMeta, observations, dateRange);
 }

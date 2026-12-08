@@ -5,6 +5,9 @@
 
 import { SERIES_REGISTRY, SeriesMetadata } from '@/lib/config/series-registry';
 import { prisma } from '@/lib/data/prisma';
+import { isDatabaseConnectionError } from '@/lib/data/errors';
+import { DateRange, formatBoeDate, isWithinDateRange } from './date-range';
+import { fetchWithRetry } from './http';
 
 const BOE_IADB_BASE = process.env.BOE_IADB_BASE_URL || 'https://www.bankofengland.co.uk/boeapps/database';
 
@@ -14,14 +17,20 @@ export interface BoeObservation {
   seriesCode: string;
 }
 
+export interface BoeAggregationResult {
+  observations: BoeObservation[];
+  errors: string[];
+}
+
 export async function fetchBoeSeries(
   seriesCodes: string[],
-  dateFrom: string = '01/Jan/2013'
+  dateFrom: string = '01/Jan/2013',
+  dateTo: string = 'now'
 ): Promise<BoeObservation[]> {
   const codesParam = seriesCodes.join(',');
-  const url = `${BOE_IADB_BASE}/_iadb-fromshowcolumns.asp?csv.x=yes&Datefrom=${encodeURIComponent(dateFrom)}&Dateto=now&SeriesCodes=${codesParam}&CSVF=TN&UsingCodes=Y&VPD=Y&VFD=N`;
+  const url = `${BOE_IADB_BASE}/_iadb-fromshowcolumns.asp?csv.x=yes&Datefrom=${encodeURIComponent(dateFrom)}&Dateto=${encodeURIComponent(dateTo)}&SeriesCodes=${encodeURIComponent(codesParam)}&CSVF=TN&UsingCodes=Y&VPD=Y&VFD=N`;
   
-  const response = await fetch(url, {
+  const response = await fetchWithRetry(url, {
     headers: { 
       'Accept': 'text/csv',
       'User-Agent': 'Mozilla/5.0 (compatible; GNLT/1.0; +https://github.com/psam21/GNLT)',
@@ -69,23 +78,71 @@ function parseBoeCsv(csvText: string, expectedCodes: string[]): BoeObservation[]
   return observations;
 }
 
-function parseBoeDate(dateStr: string): Date {
-  // Format: DD/Mon/YYYY (e.g., "02/Dec/2026")
-  const [dayStr, monthStr, yearStr] = dateStr.split('/');
-  const day = parseInt(dayStr, 10);
+export function parseBoeDate(dateStr: string): Date {
+  const isoDate = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDate) {
+    const date = new Date(Date.UTC(Number(isoDate[1]), Number(isoDate[2]) - 1, Number(isoDate[3])));
+    if (date.toISOString().slice(0, 10) !== dateStr.trim()) {
+      throw new Error(`Invalid BoE date: ${dateStr}`);
+    }
+    return date;
+  }
+
+  const dateParts = dateStr.trim().match(/^(\d{1,2})[\/\s-]([A-Za-z]{3})[\/\s-](\d{4})$/);
+  if (!dateParts) throw new Error(`Invalid BoE date: ${dateStr}`);
+  const day = Number(dateParts[1]);
+  const monthStr = dateParts[2];
+  const year = Number(dateParts[3]);
   const monthMap: Record<string, number> = {
     Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5,
     Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
   };
   const month = monthMap[monthStr];
-  const year = parseInt(yearStr, 10);
-  return new Date(year, month, day);
+  if (month === undefined) throw new Error(`Invalid BoE date: ${dateStr}`);
+  const date = new Date(Date.UTC(year, month, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day) {
+    throw new Error(`Invalid BoE date: ${dateStr}`);
+  }
+  return date;
+}
+
+export function aggregateBoeComponentObservations(
+  observations: BoeObservation[],
+  seriesCodes: string[]
+): BoeAggregationResult {
+  const totals = new Map<string, number>();
+  const errors: string[] = [];
+
+  for (const observation of observations) {
+    try {
+      const date = parseBoeDate(observation.date).toISOString().slice(0, 10);
+      const value = Number(observation.value.replace(/,/g, '').trim());
+      if (!Number.isFinite(value)) {
+        errors.push(`Invalid BoE value for ${observation.seriesCode} on ${observation.date}: ${observation.value}`);
+        continue;
+      }
+      totals.set(date, (totals.get(date) ?? 0) + value);
+    } catch (error) {
+      errors.push(`Invalid BoE observation for ${observation.seriesCode} on ${observation.date}: ${error}`);
+    }
+  }
+
+  return {
+    observations: Array.from(totals, ([date, value]) => ({
+      date,
+      value: String(value),
+      seriesCode: `weekly_components:${seriesCodes.join('+')}`,
+    })).sort((first, second) => first.date.localeCompare(second.date)),
+    errors,
+  };
 }
 
 export async function storeBoeObservations(
   seriesKey: string,
   seriesMeta: SeriesMetadata,
-  observations: BoeObservation[]
+  observations: BoeObservation[],
+  dateRange: DateRange = {},
+  isEstimated = false
 ): Promise<{ stored: number; errors: string[] }> {
   const errors: string[] = [];
   let stored = 0;
@@ -94,6 +151,8 @@ export async function storeBoeObservations(
     try {
       const observationDate = parseBoeDate(obs.date);
       const nativeValue = parseFloat(obs.value);
+
+      if (!isWithinDateRange(observationDate, dateRange)) continue;
 
       if (isNaN(nativeValue)) {
         errors.push(`Invalid value for ${seriesKey} on ${obs.date}: ${obs.value}`);
@@ -110,6 +169,7 @@ export async function storeBoeObservations(
         update: {
           nativeValue,
           retrievalDate: new Date(),
+          isEstimated,
         },
         create: {
           seriesKey,
@@ -121,10 +181,12 @@ export async function storeBoeObservations(
           nativeUnit: seriesMeta.nativeUnit,
           frequency: seriesMeta.nativeFrequency,
           sourceUrl: seriesMeta.sourceUrl,
+          isEstimated,
         },
       });
       stored++;
     } catch (error) {
+      if (isDatabaseConnectionError(error)) throw error;
       errors.push(`Failed to store ${seriesKey} on ${obs.date}: ${error}`);
     }
   }
@@ -133,26 +195,83 @@ export async function storeBoeObservations(
 }
 
 export async function fetchAndStoreBoeSeries(
-  seriesKey: string
+  seriesKey: string,
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const seriesMeta = SERIES_REGISTRY.find((s) => s.key === seriesKey);
   if (!seriesMeta) {
     throw new Error(`Series ${seriesKey} not found in registry`);
   }
 
-  // For BoE total assets, we need to fetch multiple component series
-  // and sum them for weekly, or use the quarterly total
   const alternatives = seriesMeta.alternatives as Record<string, unknown> | undefined;
   const weeklyComponents = alternatives?.weekly_components as string[] | undefined;
-  
-  let seriesCodes: string[];
-  if (weeklyComponents && weeklyComponents.length > 0) {
-    seriesCodes = weeklyComponents;
-  } else {
-    // Fallback to quarterly total
-    seriesCodes = ['RPQB75A'];
+  const endDate = dateRange.endDate ?? new Date();
+  const requestedStart = dateRange.startDate ?? new Date(Date.UTC(2006, 4, 24));
+
+  if (!weeklyComponents?.length) {
+    const startDate = requestedStart > new Date(Date.UTC(2013, 8, 30))
+      ? requestedStart
+      : new Date(Date.UTC(2013, 8, 30));
+    if (startDate > endDate) return { stored: 0, errors: [] };
+
+    const observations = await fetchBoeSeries(
+      ['RPQB75A'],
+      formatBoeDate(startDate),
+      formatBoeDate(endDate)
+    );
+    return storeBoeObservations(seriesKey, seriesMeta, observations, dateRange);
   }
 
-  const observations = await fetchBoeSeries(seriesCodes);
-  return storeBoeObservations(seriesKey, seriesMeta, observations);
+  const componentCodes = weeklyComponents.map((description) => {
+    const code = description.match(/^([A-Z0-9]+)/)?.[1];
+    if (!code) throw new Error(`Could not parse BoE series code from: ${description}`);
+    return code;
+  });
+  const errors: string[] = [];
+  let stored = 0;
+  const legacyEnd = new Date(Date.UTC(2014, 8, 24));
+  const componentStart = new Date(Date.UTC(2014, 8, 25));
+  const legacyStart = requestedStart > new Date(Date.UTC(2006, 4, 24))
+    ? requestedStart
+    : new Date(Date.UTC(2006, 4, 24));
+
+  if (legacyStart <= legacyEnd && legacyStart <= endDate) {
+    try {
+      const legacyObservations = await fetchBoeSeries(
+        ['RPWB75A'],
+        formatBoeDate(legacyStart),
+        formatBoeDate(legacyEnd < endDate ? legacyEnd : endDate)
+      );
+      const result = await storeBoeObservations(seriesKey, seriesMeta, legacyObservations, dateRange);
+      stored += result.stored;
+      errors.push(...result.errors);
+    } catch (error) {
+      errors.push(`Failed to fetch legacy BoE total assets: ${error}`);
+    }
+  }
+
+  const effectiveComponentStart = requestedStart > componentStart ? requestedStart : componentStart;
+  if (effectiveComponentStart <= endDate) {
+    try {
+      const componentObservations = await fetchBoeSeries(
+        componentCodes,
+        formatBoeDate(effectiveComponentStart),
+        formatBoeDate(endDate)
+      );
+      const aggregated = aggregateBoeComponentObservations(componentObservations, componentCodes);
+      const result = await storeBoeObservations(
+        seriesKey,
+        seriesMeta,
+        aggregated.observations,
+        dateRange,
+        true
+      );
+      stored += result.stored;
+      errors.push(...aggregated.errors, ...result.errors);
+    } catch (error) {
+      errors.push(`Failed to fetch BoE weekly component totals: ${error}`);
+    }
+  }
+
+  return { stored, errors };
 }

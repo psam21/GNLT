@@ -6,8 +6,20 @@
 
 import { SERIES_REGISTRY, SeriesMetadata } from '@/lib/config/series-registry';
 import { prisma } from '@/lib/data/prisma';
+import { isDatabaseConnectionError } from '@/lib/data/errors';
+import { DateRange, isWithinDateRange } from './date-range';
+import { get as httpGet } from 'node:http';
+import type { IncomingMessage } from 'node:http';
+import { get as httpsGet } from 'node:https';
 
-const PBOC_BASE_URL = process.env.PBOC_BASE_URL || 'http://www.pbc.gov.cn';
+const PBOC_BASE_URL = process.env.PBOC_BASE_URL || 'https://www.pbc.gov.cn';
+const PBOC_USER_AGENT = 'Mozilla/5.0 (compatible; GNLT/1.0; +https://github.com/psam21/GNLT)';
+const MAX_PBOC_REQUEST_RETRIES = 1;
+
+interface PbocHttpResponse {
+  body: Buffer;
+  contentType: string | undefined;
+}
 
 export interface PbocObservation {
   period: string; // YYYY-MM format
@@ -15,133 +27,187 @@ export interface PbocObservation {
   publishedDate?: string;
 }
 
-export async function fetchPbocLatestYearIndex(year: number): Promise<string> {
-  const url = `${PBOC_BASE_URL}/diaochatongjisi/116219/116319/${year}ntjsj/hbtjgl/index.html`;
-  
-  const response = await fetch(url, {
-    headers: { 
-      'Accept': 'text/html',
-      'User-Agent': 'Mozilla/5.0 (compatible; GNLT/1.0; +https://github.com/psam21/GNLT)',
-    },
-    next: { revalidate: 86400 },
-  });
-
-  if (!response.ok) {
-    throw new Error(`PBOC index page error for ${year}: ${response.status} ${response.statusText}`);
-  }
-
-  // PBOC serves pages in GBK encoding
-  const arrayBuffer = await response.arrayBuffer();
-  const decoder = new TextDecoder('gbk');
-  return decoder.decode(arrayBuffer);
+export interface PbocFetchResult {
+  observations: PbocObservation[];
+  errors: string[];
 }
 
-function findBalanceSheetLink(html: string, year: number): string | null {
-  // Look for "Balance Sheet of Monetary Authority" / "货币当局资产负债表" link
-  const patterns = [
-    /货币当局资产负债表/,
-    /Balance Sheet of Monetary Authority/i,
-    /hbtjgl.*\.htm/,
-  ];
+function isRetryablePbocError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+  return ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH'].includes(code) ||
+    /PBOC .* error: (?:429|5\d{2})\b|PBOC request timed out/i.test(error.message);
+}
 
-  for (const pattern of patterns) {
-    const match = html.match(new RegExp(`href=["']([^"']*${pattern.source}[^"']*)["']`, 'i'));
-    if (match) {
-      let link = match[1];
-      if (link.startsWith('/')) {
-        link = `${PBOC_BASE_URL}${link}`;
-      } else if (!link.startsWith('http')) {
-        link = `${PBOC_BASE_URL}/diaochatongjisi/116219/116319/${year}ntjsj/hbtjgl/${link}`;
-      }
-      return link;
+function getPbocResponse(
+  url: string,
+  label: string,
+  redirects = 0,
+  retries = MAX_PBOC_REQUEST_RETRIES
+): Promise<PbocHttpResponse> {
+  const target = new URL(url);
+  const get = target.protocol === 'https:' ? httpsGet : target.protocol === 'http:' ? httpGet : null;
+  if (!get) throw new Error(`Unsupported protocol for PBOC ${label}: ${target.protocol}`);
+
+  return new Promise<IncomingMessage>((resolve, reject) => {
+    const request = get(target, {
+      family: 4,
+      headers: {
+        Accept: 'text/html',
+        'User-Agent': PBOC_USER_AGENT,
+      },
+    }, resolve);
+
+    request.setTimeout(30_000, () => {
+      request.destroy(new Error(`PBOC request timed out for ${label}`));
+    });
+    request.on('error', reject);
+  }).then(async (response) => {
+    const status = response.statusCode ?? 0;
+    if (status >= 300 && status < 400) {
+      const location = response.headers.location;
+      response.resume();
+      if (!location) throw new Error(`PBOC redirect for ${label} did not include a location`);
+      if (redirects >= 5) throw new Error(`Too many redirects while fetching PBOC ${label}`);
+      return getPbocResponse(new URL(location, target).toString(), label, redirects + 1, retries);
     }
+
+    if (status < 200 || status >= 300) {
+      response.resume();
+      throw new Error(`PBOC ${label} error: ${status} ${response.statusMessage ?? ''}`.trim());
+    }
+
+    const chunks: Buffer[] = [];
+    for await (const chunk of response) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+
+    return {
+      body: Buffer.concat(chunks),
+      contentType: response.headers['content-type'],
+    };
+  }).catch(async (error: unknown) => {
+    if (retries === 0 || !isRetryablePbocError(error)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return getPbocResponse(url, label, redirects, retries - 1);
+  });
+}
+
+function decodePbocHtml({ body, contentType }: PbocHttpResponse): string {
+  const headerCharset = contentType?.match(/charset\s*=\s*["']?([^"';\s]+)/i)?.[1];
+  const meta = body.subarray(0, 4096).toString('latin1');
+  const metaCharset = meta.match(/charset\s*=\s*["']?([^"';\s/>]+)/i)?.[1];
+  const charset = (headerCharset ?? metaCharset)?.toLowerCase();
+
+  if (charset?.startsWith('gb')) return new TextDecoder('gbk').decode(body);
+  if (charset?.startsWith('utf')) return new TextDecoder('utf-8').decode(body);
+  if (charset) throw new Error(`Unsupported PBOC page encoding: ${charset}`);
+
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(body);
+  } catch {
+    return new TextDecoder('gbk').decode(body);
   }
-  return null;
+}
+
+export async function fetchPbocLatestYearIndex(year: number): Promise<string> {
+  const url = `${PBOC_BASE_URL}/diaochatongjisi/116219/116319/${year}ntjsj/hbtjgl/index.html`;
+  return decodePbocHtml(await getPbocResponse(url, `index page for ${year}`));
+}
+
+export function findBalanceSheetLink(html: string, baseUrl = PBOC_BASE_URL): string | null {
+  const heading = /货币当局资产负债表|Balance Sheet of(?:\s|&nbsp;|&#160;|<[^>]*>)*Monetary Authority/i.exec(html);
+  if (!heading) return null;
+
+  const attachment = html
+    .slice(heading.index + heading[0].length)
+    .match(/href\s*=\s*["']([^"']+\.htm(?:\?[^"']*)?)["']/i);
+  if (!attachment) return null;
+
+  const link = attachment[1].replace(/&amp;/gi, '&');
+  return new URL(link, baseUrl).toString();
 }
 
 export async function fetchPbocBalanceSheet(url: string): Promise<string> {
-  const response = await fetch(url, {
-    headers: { 
-      'Accept': 'text/html',
-      'User-Agent': 'Mozilla/5.0 (compatible; GNLT/1.0; +https://github.com/psam21/GNLT)',
-    },
-    next: { revalidate: 86400 },
-  });
-
-  if (!response.ok) {
-    throw new Error(`PBOC balance sheet error: ${response.status} ${response.statusText}`);
-  }
-
-  const arrayBuffer = await response.arrayBuffer();
-  const decoder = new TextDecoder('gbk');
-  return decoder.decode(arrayBuffer);
+  return decodePbocHtml(await getPbocResponse(url, 'balance sheet'));
 }
 
-function parsePbocHtmlTable(html: string): PbocObservation[] {
+function getCellText(cellHtml: string): string {
+  return cellHtml
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;|&#160;|&#xA0;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getRowCells(rowHtml: string): string[] {
+  return [...rowHtml.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)]
+    .map((match) => getCellText(match[1]));
+}
+
+function parsePbocPeriod(cell: string): { year: number; month: number; period: string } | null {
+  const match = cell.match(/(?:^|\D)(\d{4})[./-](0?[1-9]|1[0-2])(?:\D|$)/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  return { year, month, period: `${year}-${String(month).padStart(2, '0')}` };
+}
+
+export function parsePbocHtmlTable(html: string, year: number): PbocObservation[] {
   const observations: PbocObservation[] = [];
-  
-  // Look for table with "Total Assets" / "总资产" row
-  // PBOC tables typically have months as columns and items as rows
-  const totalAssetsRowRegex = /<tr[^>]*>.*?(?:总资产|Total Assets).*?<\/tr>/i;
-  const rowMatch = html.match(totalAssetsRowRegex);
-  
-  if (!rowMatch) {
-    // Try alternative: look for any row containing the value pattern
-    const valueCells = html.match(/<td[^>]*>(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)</g);
-    if (valueCells) {
-      // This is a fallback - we'd need more sophisticated parsing
-      console.warn('Could not find Total Assets row in PBOC HTML, using fallback');
-    }
-    return observations;
-  }
 
-  const rowHtml = rowMatch[0];
-  // Extract all numeric values from the row (monthly data)
-  const valueRegex = /<td[^>]*>([\d,]+\.?\d*)<\/td>/gi;
-  const values: string[] = [];
-  let match;
-  while ((match = valueRegex.exec(rowHtml)) !== null) {
-    values.push(match[1].replace(/,/g, ''));
-  }
+  const rows = [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)]
+    .map((match) => getRowCells(match[1]));
+  const periodCells = rows.find((cells) => cells.some((cell) => parsePbocPeriod(cell)));
+  const totalAssetsCells = rows.find((cells) =>
+    cells.some((cell) => /(?:总资产|Total\s*Assets)/i.test(cell))
+  );
+  if (!periodCells || !totalAssetsCells) return observations;
 
-  // PBOC typically shows 12 months of data
-  // We need to determine which months these correspond to
-  // This is a simplified parser - in production, you'd parse the header row for month labels
-  const currentYear = new Date().getFullYear();
-  for (let i = 0; i < Math.min(values.length, 12); i++) {
-    const month = 12 - i; // Assuming reverse chronological order
-    if (month >= 1 && month <= 12) {
-      observations.push({
-        period: `${currentYear}-${month.toString().padStart(2, '0')}`,
-        value: values[i],
-      });
-    }
+  for (let index = 0; index < periodCells.length; index++) {
+    const parsedPeriod = parsePbocPeriod(periodCells[index]);
+    if (!parsedPeriod || parsedPeriod.year !== year) continue;
+
+    const value = totalAssetsCells[index]?.replace(/,/g, '').trim();
+    if (!value || !/^-?\d+(?:\.\d+)?$/.test(value)) continue;
+
+    observations.push({ period: parsedPeriod.period, value });
   }
 
   return observations;
 }
 
 export async function fetchPbocTotalAssets(
-  years: number[] = [new Date().getFullYear(), new Date().getFullYear() - 1]
-): Promise<PbocObservation[]> {
+  years: number[] = [new Date().getUTCFullYear()]
+): Promise<PbocFetchResult> {
   const allObservations: PbocObservation[] = [];
+  const errors: string[] = [];
 
   for (const year of years) {
     try {
       const indexHtml = await fetchPbocLatestYearIndex(year);
-      const balanceSheetUrl = findBalanceSheetLink(indexHtml, year);
+      const indexUrl = `${PBOC_BASE_URL}/diaochatongjisi/116219/116319/${year}ntjsj/hbtjgl/index.html`;
+      const balanceSheetUrl = findBalanceSheetLink(indexHtml, indexUrl);
       
       if (!balanceSheetUrl) {
-        console.warn(`Could not find Balance Sheet link for PBOC ${year}`);
+        errors.push(`Could not find Balance Sheet link for PBOC ${year}`);
         continue;
       }
 
       const balanceSheetHtml = await fetchPbocBalanceSheet(balanceSheetUrl);
-      const observations = parsePbocHtmlTable(balanceSheetHtml);
+      const observations = parsePbocHtmlTable(balanceSheetHtml, year);
+      if (observations.length === 0) {
+        errors.push(`No PBOC balance-sheet observations parsed for ${year}`);
+      }
       allObservations.push(...observations);
     } catch (error) {
-      console.error(`Failed to fetch PBOC data for ${year}:`, error);
+      errors.push(`Failed to fetch PBOC data for ${year}: ${error}`);
     }
+  }
+
+  if (errors.length > 0 && allObservations.length === 0) {
+    throw new Error(errors.join('; '));
   }
 
   // Deduplicate by period (keep latest)
@@ -153,18 +219,22 @@ export async function fetchPbocTotalAssets(
     }
   }
 
-  return Array.from(byPeriod.values()).sort((a, b) => a.period.localeCompare(b.period));
+  return {
+    observations: Array.from(byPeriod.values()).sort((a, b) => a.period.localeCompare(b.period)),
+    errors,
+  };
 }
 
 function periodToDate(period: string): Date {
   const [year, month] = period.split('-').map(Number);
-  return new Date(year, month, 0); // End of month
+  return new Date(Date.UTC(year, month, 0)); // End of month
 }
 
 export async function storePbocObservations(
   seriesKey: string,
   seriesMeta: SeriesMetadata,
-  observations: PbocObservation[]
+  observations: PbocObservation[],
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const errors: string[] = [];
   let stored = 0;
@@ -173,6 +243,8 @@ export async function storePbocObservations(
     try {
       const observationDate = periodToDate(obs.period);
       const nativeValue = parseFloat(obs.value);
+
+      if (!isWithinDateRange(observationDate, dateRange)) continue;
 
       if (isNaN(nativeValue)) {
         errors.push(`Invalid value for ${seriesKey} on ${obs.period}: ${obs.value}`);
@@ -205,6 +277,7 @@ export async function storePbocObservations(
       });
       stored++;
     } catch (error) {
+      if (isDatabaseConnectionError(error)) throw error;
       errors.push(`Failed to store ${seriesKey} on ${obs.period}: ${error}`);
     }
   }
@@ -213,13 +286,25 @@ export async function storePbocObservations(
 }
 
 export async function fetchAndStorePbocSeries(
-  seriesKey: string
+  seriesKey: string,
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const seriesMeta = SERIES_REGISTRY.find((s) => s.key === seriesKey);
   if (!seriesMeta) {
     throw new Error(`Series ${seriesKey} not found in registry`);
   }
 
-  const observations = await fetchPbocTotalAssets();
-  return storePbocObservations(seriesKey, seriesMeta, observations);
+  const firstYear = dateRange.startDate?.getUTCFullYear() ?? new Date().getUTCFullYear();
+  const lastYear = dateRange.endDate?.getUTCFullYear() ?? new Date().getUTCFullYear();
+  const years = dateRange.startDate || dateRange.endDate
+    ? firstYear <= lastYear
+      ? Array.from({ length: lastYear - firstYear + 1 }, (_, index) => firstYear + index)
+      : []
+    : undefined;
+  const result = await fetchPbocTotalAssets(years);
+  const stored = await storePbocObservations(seriesKey, seriesMeta, result.observations, dateRange);
+  return {
+    stored: stored.stored,
+    errors: [...result.errors, ...stored.errors],
+  };
 }

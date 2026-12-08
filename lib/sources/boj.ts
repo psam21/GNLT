@@ -5,6 +5,9 @@
 
 import { SERIES_REGISTRY, SeriesMetadata } from '@/lib/config/series-registry';
 import { prisma } from '@/lib/data/prisma';
+import { isDatabaseConnectionError } from '@/lib/data/errors';
+import { DateRange, formatYearMonth, isWithinDateRange } from './date-range';
+import { fetchWithRetry } from './http';
 
 const BOJ_API_BASE = process.env.BOJ_API_BASE_URL || 'https://www.stat-search.boj.or.jp/api/v1';
 
@@ -20,7 +23,7 @@ export async function fetchBojSeries(
 ): Promise<BojObservation[]> {
   const url = `${BOJ_API_BASE}/getDataCode?format=csv&lang=en&db=${db}&code=${code}&startDate=${startDate}`;
   
-  const response = await fetch(url, {
+  const response = await fetchWithRetry(url, {
     headers: { 
       'Accept': 'text/csv',
       'User-Agent': 'GNLT/1.0 (+https://github.com/psam21/GNLT)',
@@ -40,28 +43,74 @@ function parseBojCsv(csvText: string): BojObservation[] {
   const lines = csvText.trim().split('\n');
   if (lines.length < 2) return [];
 
+  // Find the data header line (contains SERIES_CODE)
+  let dataStartIndex = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].includes('SERIES_CODE') || lines[i].includes('NAME_OF_TIME_SERIES')) {
+      dataStartIndex = i + 1;
+      break;
+    }
+  }
+
+  if (dataStartIndex === -1) return [];
+
   const observations: BojObservation[] = [];
-  for (let i = 1; i < lines.length; i++) {
+  for (let i = dataStartIndex; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
-    const [period, value] = line.split(',');
-    if (period && value && value !== 'ND') {
-      observations.push({ period: period.trim(), value: value.trim() });
+
+    // Parse CSV properly handling quoted fields
+    const cols = parseCsvLine(line);
+    // Format: SERIES_CODE,NAME_OF_TIME_SERIES,UNIT,FREQUENCY,CATEGORY,LAST_UPDATE,SURVEY_DATES,VALUES
+    // We need SURVEY_DATES (index 6) and VALUES (index 7)
+    if (cols.length >= 8) {
+      const period = cols[6]?.trim();
+      const value = cols[7]?.trim();
+      if (period && value && value !== 'ND' && value !== '') {
+        observations.push({ period: period.trim(), value: value.trim() });
+      }
     }
   }
   return observations;
 }
 
+function parseCsvLine(line: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (char === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        // Escaped quote
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (char === ',' && !inQuotes) {
+      result.push(current);
+      current = '';
+    } else {
+      current += char;
+    }
+  }
+  result.push(current);
+  return result;
+}
+
 function periodToDate(period: string): Date {
   const year = parseInt(period.slice(0, 4), 10);
   const month = parseInt(period.slice(4, 6), 10);
-  return new Date(year, month, 0);
+  return new Date(Date.UTC(year, month, 0));
 }
 
 export async function storeBojObservations(
   seriesKey: string,
   seriesMeta: SeriesMetadata,
-  observations: BojObservation[]
+  observations: BojObservation[],
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const errors: string[] = [];
   let stored = 0;
@@ -70,6 +119,8 @@ export async function storeBojObservations(
     try {
       const observationDate = periodToDate(obs.period);
       const nativeValue = parseFloat(obs.value);
+
+      if (!isWithinDateRange(observationDate, dateRange)) continue;
 
       if (isNaN(nativeValue)) {
         errors.push(`Invalid value for ${seriesKey} on ${obs.period}: ${obs.value}`);
@@ -101,6 +152,7 @@ export async function storeBojObservations(
       });
       stored++;
     } catch (error) {
+      if (isDatabaseConnectionError(error)) throw error;
       errors.push(`Failed to store ${seriesKey} on ${obs.period}: ${error}`);
     }
   }
@@ -109,7 +161,8 @@ export async function storeBojObservations(
 }
 
 export async function fetchAndStoreBojSeries(
-  seriesKey: string
+  seriesKey: string,
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const seriesMeta = SERIES_REGISTRY.find((s) => s.key === seriesKey);
   if (!seriesMeta) {
@@ -122,6 +175,7 @@ export async function fetchAndStoreBojSeries(
   }
   const [, db, code] = match;
 
-  const observations = await fetchBojSeries(db, code);
-  return storeBojObservations(seriesKey, seriesMeta, observations);
+  const startDate = dateRange.startDate ? formatYearMonth(dateRange.startDate) : '199804';
+  const observations = await fetchBojSeries(db, code, startDate);
+  return storeBojObservations(seriesKey, seriesMeta, observations, dateRange);
 }

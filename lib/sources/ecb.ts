@@ -5,6 +5,9 @@
 
 import { SERIES_REGISTRY, SeriesMetadata } from '@/lib/config/series-registry';
 import { prisma } from '@/lib/data/prisma';
+import { isDatabaseConnectionError } from '@/lib/data/errors';
+import { DateRange, formatIsoDate, isWithinDateRange } from './date-range';
+import { fetchWithRetry } from './http';
 
 const ECB_SDMX_BASE = process.env.ECB_SDMX_BASE_URL || 'https://data-api.ecb.europa.eu/service/data';
 
@@ -16,14 +19,15 @@ export interface EcbObservation {
 export async function fetchEcbSeries(
   dataflow: string,
   key: string,
-  startPeriod?: string
+  startPeriod?: string,
+  endPeriod?: string
 ): Promise<EcbObservation[]> {
-  let url = `${ECB_SDMX_BASE}/${dataflow}/${key}?format=csvdata`;
-  if (startPeriod) {
-    url += `&startPeriod=${startPeriod}`;
-  }
+  const params = new URLSearchParams({ format: 'csvdata' });
+  if (startPeriod) params.set('startPeriod', startPeriod);
+  if (endPeriod) params.set('endPeriod', endPeriod);
+  const url = `${ECB_SDMX_BASE}/${dataflow}/${key}?${params}`;
   
-  const response = await fetch(url, {
+  const response = await fetchWithRetry(url, {
     headers: { 
       'Accept': 'text/csv',
       'User-Agent': 'GNLT/1.0 (+https://github.com/psam21/GNLT)',
@@ -80,13 +84,13 @@ function parseEcbDate(dateStr: string): Date {
     const year = parseInt(yearStr, 10);
     const week = parseInt(weekStr, 10);
     // Approximate: Jan 4 + (week-1)*7 days
-    const jan4 = new Date(year, 0, 4);
-    const dayOfWeek = jan4.getDay(); // 0=Sun
+    const jan4 = new Date(Date.UTC(year, 0, 4));
+    const dayOfWeek = jan4.getUTCDay(); // 0=Sun
     const mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
     const firstMonday = new Date(jan4);
-    firstMonday.setDate(jan4.getDate() + mondayOffset);
+    firstMonday.setUTCDate(jan4.getUTCDate() + mondayOffset);
     const targetDate = new Date(firstMonday);
-    targetDate.setDate(firstMonday.getDate() + (week - 1) * 7 + 4); // Friday of that week
+    targetDate.setUTCDate(firstMonday.getUTCDate() + (week - 1) * 7 + 4); // Friday of that week
     return targetDate;
   }
   if (dateStr.includes('-Q')) {
@@ -95,7 +99,7 @@ function parseEcbDate(dateStr: string): Date {
     const year = parseInt(yearStr, 10);
     const quarter = parseInt(quarterStr.replace('Q', ''), 10);
     const month = quarter * 3 - 1; // End of quarter month (0-indexed)
-    return new Date(year, month + 1, 0); // Last day of quarter
+    return new Date(Date.UTC(year, month + 1, 0)); // Last day of quarter
   }
   // Daily: YYYY-MM-DD
   return new Date(dateStr);
@@ -104,7 +108,8 @@ function parseEcbDate(dateStr: string): Date {
 export async function storeEcbObservations(
   seriesKey: string,
   seriesMeta: SeriesMetadata,
-  observations: EcbObservation[]
+  observations: EcbObservation[],
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const errors: string[] = [];
   let stored = 0;
@@ -113,6 +118,8 @@ export async function storeEcbObservations(
     try {
       const observationDate = parseEcbDate(obs.date);
       const nativeValue = parseFloat(obs.value);
+
+      if (!isWithinDateRange(observationDate, dateRange)) continue;
 
       if (isNaN(nativeValue)) {
         errors.push(`Invalid value for ${seriesKey} on ${obs.date}: ${obs.value}`);
@@ -144,6 +151,7 @@ export async function storeEcbObservations(
       });
       stored++;
     } catch (error) {
+      if (isDatabaseConnectionError(error)) throw error;
       errors.push(`Failed to store ${seriesKey} on ${obs.date}: ${error}`);
     }
   }
@@ -152,7 +160,8 @@ export async function storeEcbObservations(
 }
 
 export async function fetchAndStoreEcbSeries(
-  seriesKey: string
+  seriesKey: string,
+  dateRange: DateRange = {}
 ): Promise<{ stored: number; errors: string[] }> {
   const seriesMeta = SERIES_REGISTRY.find((s) => s.key === seriesKey);
   if (!seriesMeta) {
@@ -167,6 +176,8 @@ export async function fetchAndStoreEcbSeries(
   const dataflow = parts[0];
   const key = parts.slice(1).join('.');
 
-  const observations = await fetchEcbSeries(dataflow, key);
-  return storeEcbObservations(seriesKey, seriesMeta, observations);
+  const startPeriod = dateRange.startDate ? formatIsoDate(dateRange.startDate) : undefined;
+  const endPeriod = dateRange.endDate ? formatIsoDate(dateRange.endDate) : undefined;
+  const observations = await fetchEcbSeries(dataflow, key, startPeriod, endPeriod);
+  return storeEcbObservations(seriesKey, seriesMeta, observations, dateRange);
 }

@@ -5,6 +5,7 @@
 
 import { 
   generateFrequencyDates, 
+  getPeriodEndDates,
   getAlignedComponentDates, 
   isCarriedForwardForFrequency,
   getDataFreshnessStatus,
@@ -22,6 +23,36 @@ describe('Period Aggregation', () => {
       expect(dates.length).toBe(5);
       expect(dates[0].toISOString().split('T')[0]).toBe('2024-01-01');
       expect(dates[4].toISOString().split('T')[0]).toBe('2024-01-05');
+    });
+
+    describe('getPeriodEndDates', () => {
+      const dates = [
+        new Date('2026-12-01T00:00:00.000Z'),
+        new Date('2026-12-02T00:00:00.000Z'),
+        new Date('2026-12-06T00:00:00.000Z'),
+        new Date('2026-12-07T00:00:00.000Z'),
+        new Date('2026-12-08T00:00:00.000Z'),
+        new Date('2027-01-01T00:00:00.000Z'),
+      ];
+
+      it('keeps every available date for daily calculations', () => {
+        expect(getPeriodEndDates(dates, 'daily')).toEqual(dates);
+      });
+
+      it('keeps the latest observed date in each Monday-to-Sunday week', () => {
+        expect(getPeriodEndDates(dates, 'weekly')).toEqual([
+          new Date('2026-12-06T00:00:00.000Z'),
+          new Date('2026-12-08T00:00:00.000Z'),
+          new Date('2027-01-01T00:00:00.000Z'),
+        ]);
+      });
+
+      it('keeps the latest observed date in each calendar month', () => {
+        expect(getPeriodEndDates(dates, 'monthly')).toEqual([
+          new Date('2026-12-08T00:00:00.000Z'),
+          new Date('2027-01-01T00:00:00.000Z'),
+        ]);
+      });
     });
 
     it('generates weekly dates (Monday start) correctly', () => {

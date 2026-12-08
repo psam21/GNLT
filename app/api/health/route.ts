@@ -7,6 +7,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getLatestIngestionStatus } from '@/lib/ingestion/orchestrator';
 import { SERIES_REGISTRY, FX_REGISTRY } from '@/lib/config/series-registry';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(request: NextRequest): Promise<NextResponse> {
   try {
     const status = await getLatestIngestionStatus();

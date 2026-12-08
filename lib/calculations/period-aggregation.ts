@@ -83,6 +83,31 @@ export function generateFrequencyDates(
   return dates;
 }
 
+export function getPeriodEndDates(
+  observationDates: Date[],
+  frequency: Frequency
+): Date[] {
+  if (frequency === 'daily') return observationDates;
+
+  const periodEnds = new Map<string, Date>();
+  for (const date of observationDates) {
+    let periodKey: string;
+    if (frequency === 'weekly') {
+      const monday = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+      const dayOfWeek = monday.getUTCDay();
+      monday.setUTCDate(monday.getUTCDate() + (dayOfWeek === 0 ? -6 : 1 - dayOfWeek));
+      periodKey = monday.toISOString().slice(0, 10);
+    } else {
+      periodKey = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+    }
+
+    const currentEnd = periodEnds.get(periodKey);
+    if (!currentEnd || date > currentEnd) periodEnds.set(periodKey, date);
+  }
+
+  return [...periodEnds.values()].sort((first, second) => first.getTime() - second.getTime());
+}
+
 /**
  * For a given target date and frequency, find the applicable observation date for each component
  * This implements the "as-of-date alignment" rule from spec section 3.4

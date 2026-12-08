@@ -15,7 +15,12 @@
     "db:push": "prisma db push",
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio",
-    "backfill": "tsx scripts/backfill.ts"
+    "backfill": "tsx scripts/backfill.ts",
+    "backfill:sources": "tsx scripts/backfill-sources.ts",
+    "backfill:fx": "tsx scripts/backfill-fx.ts",
+    "backfill:normalize": "tsx scripts/backfill-normalize.ts",
+    "backfill:carry-forward": "tsx scripts/backfill-carry-forward.ts",
+    "backfill:calculate": "tsx scripts/backfill-calculate.ts"
   },
   "repository": {
     "type": "git",

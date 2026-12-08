@@ -4,7 +4,7 @@ const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
 };
 
-// Create a mock Prisma client for build time when DATABASE_URL is not available
+// Create a mock Prisma client for build time when no database URL is available.
 function createMockPrisma() {
   const mockModel = {
     findFirst: async () => null,
@@ -27,10 +27,16 @@ function createMockPrisma() {
   } as unknown as PrismaClient;
 }
 
+const databaseUrl =
+  process.env.DATABASE_URL_POOLED ||
+  process.env.DATABASE_URL ||
+  process.env.PRISMA_DATABASE_URL;
+
 export const prisma =
   globalForPrisma.prisma ??
-  (process.env.DATABASE_URL
+  (databaseUrl
     ? new PrismaClient({
+        datasources: { db: { url: databaseUrl } },
         log: process.env.NODE_ENV === 'development' ? ['query', 'error', 'warn'] : ['error'],
       })
     : createMockPrisma());

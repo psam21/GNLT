@@ -73,6 +73,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         seriesResults: result.seriesResults,
         fxResults: result.fxResults,
         normalizationResult: result.normalizationResult,
+        carryForwardResults: result.carryForwardResults,
         calculationResults: result.calculationResults,
       },
     });

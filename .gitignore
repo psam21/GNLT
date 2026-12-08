@@ -48,7 +48,9 @@ prisma/migrations/
 
 # Logs
 logs/
+/temp/
 *.log
 
 # OS
 Thumbs.db
+.env*.local

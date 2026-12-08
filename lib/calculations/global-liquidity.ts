@@ -3,9 +3,12 @@
  * Pure functions for calculating global net liquidity from normalized components
  */
 
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/data/prisma';
+import { isDatabaseConnectionError } from '@/lib/data/errors';
+import { retryDatabaseOperation } from '@/lib/data/retry';
 import { COMPONENT_KEYS, DEDUCTION_KEYS, getSeriesByKey } from '@/lib/config/series-registry';
-import { convertAllComponentsForDate } from './fx-conversion';
+import { getPeriodEndDates } from './period-aggregation';
 
 export interface GlobalLiquidityInputs {
   fedTotalAssetsUsd: number;
@@ -59,22 +62,31 @@ export async function calculateGlobalLiquidityForDate(
   date: Date,
   frequency: 'daily' | 'weekly' | 'monthly'
 ): Promise<GlobalLiquidityResult | null> {
-  // Get all converted components for this date
-  const components = await convertAllComponentsForDate(date);
-  
-  if (components.length === 0) {
-    return null;
-  }
-
-  // Build inputs object
+  const requiredKeys = [...COMPONENT_KEYS, ...DEDUCTION_KEYS];
+  const components = await prisma.$queryRaw<Array<{
+    componentKey: string;
+    observationDate: Date;
+    usdValue: Prisma.Decimal;
+    isCarriedForward: boolean;
+  }>>(Prisma.sql`
+    SELECT DISTINCT ON ("componentKey")
+      "componentKey",
+      "observationDate",
+      "usdValue",
+      "isCarriedForward"
+    FROM "NormalizedComponent"
+    WHERE "componentKey" IN (${Prisma.join(requiredKeys)})
+      AND "observationDate" <= ${date}
+    ORDER BY "componentKey", "observationDate" DESC
+  `);
   const inputs: Partial<GlobalLiquidityInputs> = {};
   const componentObservationDates: Record<string, Date> = {};
 
-  for (const comp of components) {
-    const value = comp.usdValue;
-    componentObservationDates[comp.componentKey] = comp.observationDate;
+  for (const component of components) {
+    const value = Number(component.usdValue);
+    componentObservationDates[component.componentKey] = component.observationDate;
 
-    switch (comp.componentKey) {
+    switch (component.componentKey) {
       case 'fed_total_assets':
         inputs.fedTotalAssetsUsd = value;
         break;
@@ -90,34 +102,17 @@ export async function calculateGlobalLiquidityForDate(
       case 'ecb_total_assets':
         inputs.ecbTotalAssetsUsd = value;
         break;
-    }
-  }
-
-  // Get deduction components (USD, no FX conversion needed)
-  for (const deductionKey of DEDUCTION_KEYS) {
-    const deduction = await prisma.normalizedComponent.findFirst({
-      where: { componentKey: deductionKey, observationDate: { lte: date } },
-      orderBy: { observationDate: 'desc' },
-    });
-
-    if (deduction) {
-      componentObservationDates[deductionKey] = deduction.observationDate;
-      const value = Number(deduction.usdValue); // Already in USD
-      
-      switch (deductionKey) {
-        case 'fed_on_rrp':
-          inputs.fedOnRrpUsd = value;
-          break;
-        case 'us_tga':
-          inputs.usTgaUsd = value;
-          break;
-      }
+      case 'fed_on_rrp':
+        inputs.fedOnRrpUsd = value;
+        break;
+      case 'us_tga':
+        inputs.usTgaUsd = value;
+        break;
     }
   }
 
   // Check if we have all required components
-  const requiredKeys = [...COMPONENT_KEYS, ...DEDUCTION_KEYS];
-  const missingKeys = requiredKeys.filter((key) => !(key in inputs));
+  const missingKeys = requiredKeys.filter((key) => !(key in componentObservationDates));
   
   if (missingKeys.length > 0) {
     console.warn(`Missing components for ${date.toISOString()}: ${missingKeys.join(', ')}`);
@@ -131,12 +126,11 @@ export async function calculateGlobalLiquidityForDate(
   const now = new Date();
   const observationDates = Object.values(componentObservationDates);
   const oldestComponentDate = new Date(Math.min(...observationDates.map((d) => d.getTime())));
-  const maxAgeDays = Math.floor((now.getTime() - oldestComponentDate.getTime()) / (1000 * 60 * 60 * 24));
   
   let dataFreshness: 'fresh' | 'stale' | 'mixed' = 'fresh';
-  const hasStale = components.some((c) => c.isCarriedForward) || 
+  const hasStale = components.some((component) => component?.isCarriedForward) ||
     Object.values(componentObservationDates).some((d) => Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24)) > 30);
-  const allFresh = components.every((c) => !c.isCarriedForward) &&
+  const allFresh = components.every((component) => component && !component.isCarriedForward) &&
     Object.values(componentObservationDates).every((d) => Math.floor((now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24)) <= 7);
   
   if (hasStale && !allFresh) dataFreshness = 'mixed';
@@ -173,72 +167,95 @@ export async function calculateAndStoreGlobalLiquidity(
   let calculated = 0;
 
   // Get all dates that have at least some component data
-  const dates = await getCalculationDates(startDate, endDate, frequency);
+  const dates = await retryDatabaseOperation(
+    `Finding ${frequency} calculation dates`,
+    () => getCalculationDates(startDate, endDate, frequency)
+  );
+  if (dates.length === 0) {
+    return {
+      calculated: 0,
+      errors: [`No complete component data found for ${frequency} between ${startDate.toISOString()} and ${endDate.toISOString()}`],
+    };
+  }
+  let runningPeak = await retryDatabaseOperation(
+    `Finding the previous ${frequency} peak`,
+    () => getHistoricalPeakBefore(frequency, dates[0])
+  );
 
   for (const date of dates) {
     try {
-      const result = await calculateGlobalLiquidityForDate(date, frequency);
-      
-      if (!result) {
+      const currentPeak = await retryDatabaseOperation(
+        `${frequency} calculation for ${date.toISOString().slice(0, 10)}`,
+        async () => {
+          const result = await calculateGlobalLiquidityForDate(date, frequency);
+          if (!result) return null;
+
+          const peak = !runningPeak || result.globalNetLiquidityUsd > runningPeak.peakValueUsd
+            ? {
+              peakValueUsd: result.globalNetLiquidityUsd,
+              peakDate: date,
+            }
+            : runningPeak;
+
+          const gapFromPeakUsd = peak.peakValueUsd - result.globalNetLiquidityUsd;
+          const gapFromPeakPct = (gapFromPeakUsd / peak.peakValueUsd) * 100;
+
+          await prisma.globalLiquidityObservation.upsert({
+            where: {
+              frequency_observationDate: {
+                frequency,
+                observationDate: date,
+              },
+            },
+            update: {
+              fedTotalAssetsUsd: result.fedTotalAssetsUsd,
+              bojTotalAssetsUsd: result.bojTotalAssetsUsd,
+              pbocTotalAssetsUsd: result.pbocTotalAssetsUsd,
+              boeTotalAssetsUsd: result.boeTotalAssetsUsd,
+              ecbTotalAssetsUsd: result.ecbTotalAssetsUsd,
+              fedOnRrpUsd: result.fedOnRrpUsd,
+              usTgaUsd: result.usTgaUsd,
+              globalNetLiquidityUsd: result.globalNetLiquidityUsd,
+              peakValueUsd: peak.peakValueUsd,
+              peakDate: peak.peakDate,
+              gapFromPeakUsd,
+              gapFromPeakPct,
+              dataFreshness: result.dataFreshness,
+              oldestComponentDate: result.oldestComponentDate,
+            },
+            create: {
+              frequency,
+              observationDate: date,
+              fedTotalAssetsUsd: result.fedTotalAssetsUsd,
+              bojTotalAssetsUsd: result.bojTotalAssetsUsd,
+              pbocTotalAssetsUsd: result.pbocTotalAssetsUsd,
+              boeTotalAssetsUsd: result.boeTotalAssetsUsd,
+              ecbTotalAssetsUsd: result.ecbTotalAssetsUsd,
+              fedOnRrpUsd: result.fedOnRrpUsd,
+              usTgaUsd: result.usTgaUsd,
+              globalNetLiquidityUsd: result.globalNetLiquidityUsd,
+              peakValueUsd: peak.peakValueUsd,
+              peakDate: peak.peakDate,
+              gapFromPeakUsd,
+              gapFromPeakPct,
+              dataFreshness: result.dataFreshness,
+              oldestComponentDate: result.oldestComponentDate,
+            },
+          });
+
+          return peak;
+        }
+      );
+
+      if (!currentPeak) {
         errors.push(`Insufficient data for ${frequency} calculation on ${date.toISOString().split('T')[0]}`);
         continue;
       }
 
-      // Calculate peak and gap
-      const peak = await getHistoricalPeak(frequency, date);
-      let gapFromPeakUsd: number | null = null;
-      let gapFromPeakPct: number | null = null;
-      
-      if (peak) {
-        gapFromPeakUsd = peak.peakValueUsd - result.globalNetLiquidityUsd;
-        gapFromPeakPct = (gapFromPeakUsd / peak.peakValueUsd) * 100;
-      }
-
-      await prisma.globalLiquidityObservation.upsert({
-        where: {
-          frequency_observationDate: {
-            frequency,
-            observationDate: date,
-          },
-        },
-        update: {
-          fedTotalAssetsUsd: result.fedTotalAssetsUsd,
-          bojTotalAssetsUsd: result.bojTotalAssetsUsd,
-          pbocTotalAssetsUsd: result.pbocTotalAssetsUsd,
-          boeTotalAssetsUsd: result.boeTotalAssetsUsd,
-          ecbTotalAssetsUsd: result.ecbTotalAssetsUsd,
-          fedOnRrpUsd: result.fedOnRrpUsd,
-          usTgaUsd: result.usTgaUsd,
-          globalNetLiquidityUsd: result.globalNetLiquidityUsd,
-          peakValueUsd: peak?.peakValueUsd || null,
-          peakDate: peak?.peakDate || null,
-          gapFromPeakUsd,
-          gapFromPeakPct,
-          dataFreshness: result.dataFreshness,
-          oldestComponentDate: result.oldestComponentDate,
-        },
-        create: {
-          frequency,
-          observationDate: date,
-          fedTotalAssetsUsd: result.fedTotalAssetsUsd,
-          bojTotalAssetsUsd: result.bojTotalAssetsUsd,
-          pbocTotalAssetsUsd: result.pbocTotalAssetsUsd,
-          boeTotalAssetsUsd: result.boeTotalAssetsUsd,
-          ecbTotalAssetsUsd: result.ecbTotalAssetsUsd,
-          fedOnRrpUsd: result.fedOnRrpUsd,
-          usTgaUsd: result.usTgaUsd,
-          globalNetLiquidityUsd: result.globalNetLiquidityUsd,
-          peakValueUsd: peak?.peakValueUsd || null,
-          peakDate: peak?.peakDate || null,
-          gapFromPeakUsd,
-          gapFromPeakPct,
-          dataFreshness: result.dataFreshness,
-          oldestComponentDate: result.oldestComponentDate,
-        },
-      });
-
+      runningPeak = currentPeak;
       calculated++;
     } catch (error) {
+      if (isDatabaseConnectionError(error)) throw error;
       errors.push(`Failed to calculate ${frequency} for ${date.toISOString().split('T')[0]}: ${error}`);
     }
   }
@@ -251,24 +268,38 @@ async function getCalculationDates(
   endDate: Date,
   frequency: 'daily' | 'weekly' | 'monthly'
 ): Promise<Date[]> {
-  // Get all dates that have at least one component observation
   const componentKeys = [...COMPONENT_KEYS, ...DEDUCTION_KEYS];
-  
+  const firstObservationDates = await Promise.all(componentKeys.map(async (componentKey) => {
+    const first = await prisma.normalizedComponent.findFirst({
+      where: {
+        componentKey,
+        observationDate: { gte: startDate, lte: endDate },
+      },
+      select: { observationDate: true },
+      orderBy: { observationDate: 'asc' },
+    });
+    return first?.observationDate ?? null;
+  }));
+  if (firstObservationDates.some((date) => date === null)) return [];
+
+  const completeStartDate = new Date(Math.max(
+    startDate.getTime(),
+    ...firstObservationDates.map((date) => date!.getTime())
+  ));
   const observations = await prisma.normalizedComponent.findMany({
     where: {
       componentKey: { in: componentKeys },
-      observationDate: { gte: startDate, lte: endDate },
+      observationDate: { gte: completeStartDate, lte: endDate },
     },
     select: { observationDate: true },
     distinct: ['observationDate'],
     orderBy: { observationDate: 'asc' },
   });
 
-  const dates = observations.map((o) => o.observationDate);
-  
-  // For weekly/monthly, we might want to generate regular intervals
-  // but spec says use latest available observation within period
-  return dates;
+  return getPeriodEndDates(
+    observations.map((observation) => observation.observationDate),
+    frequency
+  );
 }
 
 interface PeakInfo {
@@ -276,14 +307,14 @@ interface PeakInfo {
   peakDate: Date;
 }
 
-async function getHistoricalPeak(
+async function getHistoricalPeakBefore(
   frequency: string,
-  asOfDate: Date
+  beforeDate: Date
 ): Promise<PeakInfo | null> {
   const peakObs = await prisma.globalLiquidityObservation.findFirst({
     where: {
       frequency,
-      observationDate: { lte: asOfDate },
+      observationDate: { lt: beforeDate },
     },
     orderBy: { globalNetLiquidityUsd: 'desc' },
   });
