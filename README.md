@@ -51,7 +51,7 @@ All foreign central bank balance sheets are converted to USD using **historical 
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22.x or 24.x (Vercel uses 24.x)
 - PostgreSQL database
 - FRED API key (optional; public FRED CSV endpoints are used when no valid key is configured)
 

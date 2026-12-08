@@ -1,6 +1,9 @@
 {
   "name": "gnlt",
   "version": "1.0.0",
+  "engines": {
+    "node": ">=22.0.0 <25.0.0"
+  },
   "description": "Global Net Liquidity Tracker",
   "private": true,
   "scripts": {
